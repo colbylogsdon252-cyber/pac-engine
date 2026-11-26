@@ -3,18 +3,28 @@
 Integrators provision a dedicated database and explicit tenant-bound event source.
 Legacy events without verified tenant attribution are rejected.
 """
+from contextlib import closing
 import json
+import os
 import sqlite3
 import time
 import uuid
 from pac_webhook_worker import SecureWebhookSender, validate_destination
 from pac_notification_outbox import signed_headers
+from pac_subscriber_credentials import CredentialUnavailable, require_private_database, unseal
 
 
 class WebhookKeyway:
     def __init__(self, path):
         self.path = str(path)
-        with self.connect() as db:
+        # SQLite derives permissions for auxiliary files from the database.
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        with closing(self.connect()) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS pac_keyway_subscriptions (
                 subscription_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
                 destination TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -28,8 +38,12 @@ class WebhookKeyway:
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15, isolation_level=None)
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=FULL")
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+        except BaseException:
+            db.close()
+            raise
         return db
 
     @staticmethod
@@ -90,11 +104,16 @@ class WebhookKeyway:
             return len(subscriptions)
 
     def claim(self, tenant_id, now=None, lease_seconds=30):
+        item, _ = self._claim(tenant_id, now, lease_seconds)
+        return item
+
+    def _claim(self, tenant_id, now, lease_seconds, authorize=None):
         self.identity(tenant_id)
         now = int(time.time()) if now is None else now
-        with self.connect() as db:
+        headers = None
+        with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT d.delivery_id,d.event_id,d.payload,d.attempts,s.destination
+            row = db.execute("""SELECT d.delivery_id,d.event_id,d.payload,d.attempts,s.destination,d.subscription_id
                 FROM pac_keyway_deliveries d JOIN pac_keyway_subscriptions s
                 ON d.subscription_id=s.subscription_id AND d.tenant_id=s.tenant_id
                 WHERE d.tenant_id=? AND s.enabled=1 AND
@@ -102,13 +121,16 @@ class WebhookKeyway:
                 (d.state='leased' AND d.lease_until<=?))
                 ORDER BY d.rowid LIMIT 1""", (tenant_id,now,now)).fetchone()
             if row:
+                if authorize is not None:
+                    headers = authorize(db, row[5], row[1], row[2], now)
                 db.execute("""UPDATE pac_keyway_deliveries SET state='leased',
                     attempts=attempts+1,lease_until=? WHERE delivery_id=?""",
                     (now+lease_seconds,row[0]))
             db.commit()
-        return None if row is None else {
+        item = None if row is None else {
             "delivery_id":row[0],"event_id":row[1],"payload":row[2],
             "attempt":row[3]+1,"destination":row[4],"lease_until":now+lease_seconds}
+        return item, headers
 
     def finish(self, tenant_id, item, delivered, now=None):
         self.identity(tenant_id)
@@ -129,14 +151,43 @@ class WebhookKeyway:
             return changed == 1
 
 
-def deliver_one(keyway, tenant_id, signing_secret, sender_factory=SecureWebhookSender, now=None):
-    item = keyway.claim(tenant_id, now=now)
-    if item is None:
-        return None
-    headers = signed_headers(item["event_id"],item["payload"],signing_secret,timestamp=now)
+def deliver_one(keyway, tenant_id, signing_secret=None, sender_factory=SecureWebhookSender,
+                now=None, *, wrapping_key_file=None):
+    def authorize(db, subscriber, event_id, payload, timestamp):
+        managed = db.execute("""SELECT 1 FROM sqlite_schema WHERE type='table'
+            AND name IN ('pac_integration_identity', 'pac_subscriber_credentials')""").fetchone()
+        if managed or wrapping_key_file is not None:
+            if wrapping_key_file is None or signing_secret is not None:
+                raise CredentialUnavailable("Subscriber credential unavailable")
+            require_private_database(keyway.path)
+            row = db.execute("""SELECT key_id,secret FROM pac_subscriber_credentials
+                WHERE subscription_id=? AND tenant_id=? AND encrypted=1""", (subscriber, tenant_id)).fetchone()
+            if row is None:
+                raise CredentialUnavailable("Subscriber credential unavailable")
+            key_id, envelope = row
+            secret = unseal(wrapping_key_file, tenant_id, subscriber, key_id, envelope)
+            headers = signed_headers(event_id, payload, secret, timestamp=timestamp)
+            headers["X-PAC-Key-ID"] = key_id
+            return headers
+        return signed_headers(event_id, payload, signing_secret, timestamp=timestamp)
+
+    # Authorize against the enabled subscription under the same write lock as
+    # rotation and revocation. A storage failure rolls back the delivery claim.
     try:
-        delivered = sender_factory(item["destination"])(item["payload"],headers) is True
-    except Exception:
-        delivered = False
-    finalized = keyway.finish(tenant_id,item,delivered,now=now)
-    return {"delivery_id":item["delivery_id"],"delivered":delivered,"finalized":finalized}
+        if wrapping_key_file is not None:
+            require_private_database(keyway.path)
+        item, headers = keyway._claim(tenant_id, now, 30, authorize)
+    except CredentialUnavailable:
+        raise
+    except (OSError, sqlite3.Error):
+        pass
+    else:
+        if item is None:
+            return None
+        try:
+            delivered = sender_factory(item["destination"])(item["payload"], headers) is True
+        except Exception:
+            delivered = False
+        finalized = keyway.finish(tenant_id, item, delivered, now=now)
+        return {"delivery_id": item["delivery_id"], "delivered": delivered, "finalized": finalized}
+    raise CredentialUnavailable("Subscriber credential storage unavailable")
