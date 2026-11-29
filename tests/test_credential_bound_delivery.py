@@ -1,5 +1,6 @@
 """Verify canonical event delivery with isolated subscriber signing credentials."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import hmac
@@ -10,11 +11,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from pac_authoritative_event_router import AuthoritativeEventRouter
-from pac_integration_identity import IntegrationIdentity
+from pac_integration_identity import EnrollmentDenied, IntegrationIdentity
 from pac_protected_execution import DurableExecutionStore
 from pac_subscriber_credentials import CredentialUnavailable
 from pac_webhook_keyway import deliver_one
@@ -316,3 +318,97 @@ assert identity.deliver_one("alpha", sender_factory=factory, now=9999999999) is 
         self.assertEqual(self.sql("SELECT state FROM pac_keyway_deliveries"), [("pending",)])
         self.assertEqual(self.sql("""SELECT COUNT(*) FROM pac_enrollment_audit
             WHERE event='subscriber_revoked'"""), [(0,)])
+
+    def test_invalid_head_job_is_tenant_local_and_revocation_unblocks_sibling(self):
+        sibling, sibling_key, _ = self.identity.enroll(
+            "alpha", self.token, "https://example.com/alpha-sibling"
+        )
+        beta_token = self.identity.issue_tenant("beta")
+        _, beta_key, _ = self.identity.enroll("beta", beta_token, "https://example.com/beta")
+        event_id = self.route_canonical_event()
+        self.sql("UPDATE pac_keyway_deliveries SET payload=? WHERE subscription_id=?",
+                 ('{"tenant_id":"beta"}', self.subscriber))
+        self.keyway.enqueue_verified("beta", "beta-event", '{"tenant_id":"beta"}', "beta")
+
+        sender = Mock(return_value=Mock(return_value=True))
+        with self.assertRaises(CredentialUnavailable):
+            self.identity.deliver_one("alpha", sender_factory=sender, now=NOW)
+        sender.assert_not_called()
+        self.assertEqual(self.sql("""SELECT state,attempts FROM pac_keyway_deliveries
+            WHERE tenant_id='alpha' ORDER BY rowid"""), [("pending", 0), ("pending", 0)])
+        with self.assertRaises(EnrollmentDenied):
+            self.identity.revoke("alpha", beta_token, self.subscriber)
+
+        self.assertTrue(self.identity.deliver_one("beta", sender_factory=sender, now=NOW)["delivered"])
+        self.assertEqual(sender.return_value.call_args.args[1]["X-PAC-Key-ID"], beta_key)
+        self.assertEqual(DurableExecutionStore(self.pac_database).state("execution_a"), "completed")
+        self.identity.revoke("alpha", self.token, self.subscriber)
+        self.assertTrue(self.identity.deliver_one("alpha", sender_factory=sender, now=NOW)["delivered"])
+        headers = sender.return_value.call_args.args[1]
+        self.assertEqual((headers["X-PAC-Event-ID"], headers["X-PAC-Key-ID"]),
+                         (event_id, sibling_key))
+        self.assertEqual(dict(self.sql("""SELECT subscription_id,state FROM pac_keyway_deliveries
+            WHERE tenant_id='alpha'""")), {self.subscriber: "dead", sibling: "delivered"})
+
+    def test_unavailable_mount_after_claim_recovers_with_only_current_key(self):
+        event_id = self.route_canonical_event()
+        send = Mock(return_value=True)
+        original = self.key_file.with_suffix(".offline")
+
+        def factory(destination):
+            self.key_file.rename(original)
+            return send
+
+        try:
+            with self.assertRaises(CredentialUnavailable) as caught:
+                self.identity.deliver_one("alpha", sender_factory=factory, now=NOW)
+            self.assertNotIn(str(self.key_file), str(caught.exception))
+            self.assertIsNone(caught.exception.__context__)
+            send.assert_not_called()
+            self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"),
+                             [("leased", 1)])
+        finally:
+            if original.exists():
+                original.rename(self.key_file)
+
+        key_id, current = self.identity.rotate("alpha", self.token, self.subscriber)
+        factory = Mock(return_value=send)
+        self.assertIsNone(self.identity.deliver_one("alpha", sender_factory=factory, now=NOW + 29))
+        factory.assert_not_called()
+        outcome = self.identity.deliver_one("alpha", sender_factory=factory, now=NOW + 30)
+        self.assertTrue(outcome["delivered"] and outcome["finalized"])
+        send.assert_called_once()
+        body, headers = send.call_args.args
+        self.assertEqual(headers["X-PAC-Key-ID"], key_id)
+        self.assertEqual(headers["X-PAC-Signature"], self.signature(current, event_id, body, NOW + 30))
+        self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"),
+                         [("delivered", 2)])
+
+    def test_concurrent_rotation_then_revocation_denies_already_leased_worker(self):
+        self.route_canonical_event()
+        leased, release = threading.Event(), threading.Event()
+        send = Mock()
+
+        def factory(destination):
+            leased.set()
+            if not release.wait(5):
+                raise TimeoutError("Delivery test did not release leased worker")
+            return send
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            dispatch = workers.submit(self.identity.deliver_one, "alpha", sender_factory=factory, now=NOW)
+            try:
+                self.assertTrue(leased.wait(5))
+                self.identity.rotate("alpha", self.token, self.subscriber)
+                self.identity.revoke("alpha", self.token, self.subscriber)
+            finally:
+                release.set()
+            with self.assertRaisesRegex(CredentialUnavailable, "dispatch authorization"):
+                dispatch.result(timeout=10)
+        send.assert_not_called()
+        self.assertEqual(self.sql("SELECT state,attempts,lease_until FROM pac_keyway_deliveries"),
+                         [("dead", 1, None)])
+        self.assertEqual(self.sql("SELECT key_id FROM pac_subscriber_credentials"), [])
+        self.assertEqual(self.sql("""SELECT event FROM pac_enrollment_audit
+            WHERE event IN ('subscriber_key_rotated', 'subscriber_revoked') ORDER BY sequence"""),
+                         [("subscriber_key_rotated",), ("subscriber_revoked",)])
