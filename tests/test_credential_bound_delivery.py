@@ -9,7 +9,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from pac_authoritative_event_router import AuthoritativeEventRouter
 from pac_integration_identity import IntegrationIdentity
@@ -63,8 +63,8 @@ class CredentialBoundDeliveryTests(unittest.TestCase):
                          [("pending", 0)])
 
     @staticmethod
-    def signature(secret, event_id, body):
-        message = f"{event_id}.{NOW}.{body}".encode()
+    def signature(secret, event_id, body, now=NOW):
+        message = f"{event_id}.{now}.{body}".encode()
         return "sha256=" + hmac.new(secret, message, hashlib.sha256).hexdigest()
 
     def test_canonical_fanout_signs_with_the_matching_subscriber_key(self):
@@ -152,3 +152,84 @@ class CredentialBoundDeliveryTests(unittest.TestCase):
         self.assert_dispatch_denied()
         self.sql("DELETE FROM pac_subscriber_credentials WHERE subscription_id=?", (self.subscriber,))
         self.assert_dispatch_denied()
+
+    def test_rotation_between_claim_and_dispatch_uses_latest_signing_key(self):
+        event_id = self.route_canonical_event()
+        send = Mock(return_value=True)
+        rotated = []
+
+        def factory(destination):
+            self.assertEqual(destination, self.destination)
+            self.assertEqual(self.sql("SELECT state FROM pac_keyway_deliveries"), [("leased",)])
+            rotated.append(self.identity.rotate("alpha", self.token, self.subscriber))
+            rotated.append(self.identity.rotate("alpha", self.token, self.subscriber))
+            return send
+
+        outcome = self.identity.deliver_one("alpha", sender_factory=factory, now=NOW)
+        self.assertTrue(outcome["delivered"] and outcome["finalized"])
+        send.assert_called_once()
+        body, headers = send.call_args.args
+        latest_id, latest_secret = rotated[-1]
+        self.assertEqual(headers["X-PAC-Key-ID"], latest_id)
+        self.assertEqual(headers["X-PAC-Signature"], self.signature(latest_secret, event_id, body))
+        for stale_secret in (self.secret, rotated[0][1]):
+            self.assertNotEqual(headers["X-PAC-Signature"], self.signature(stale_secret, event_id, body))
+
+    def test_retry_after_rotation_loads_current_key(self):
+        event_id = self.route_canonical_event()
+        send = Mock(side_effect=[False, True])
+        factory = Mock(return_value=send)
+        first = self.identity.deliver_one("alpha", sender_factory=factory, now=NOW)
+        self.assertFalse(first["delivered"])
+        self.assertTrue(first["finalized"])
+        current_id, current_secret = self.identity.rotate("alpha", self.token, self.subscriber)
+        second = self.identity.deliver_one("alpha", sender_factory=factory, now=NOW + 2)
+        self.assertTrue(second["delivered"] and second["finalized"])
+        old_body, old_headers = send.call_args_list[0].args
+        body, headers = send.call_args_list[1].args
+        self.assertEqual(body, old_body)
+        self.assertEqual(old_headers["X-PAC-Key-ID"], self.key_id)
+        self.assertEqual(headers["X-PAC-Key-ID"], current_id)
+        self.assertEqual(headers["X-PAC-Signature"], self.signature(current_secret, event_id, body, NOW + 2))
+        self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"), [("delivered", 2)])
+
+    def test_corrupt_rotated_key_after_claim_denies_transport(self):
+        self.route_canonical_event()
+        send = Mock()
+
+        def factory(destination):
+            self.identity.rotate("alpha", self.token, self.subscriber)
+            self.sql("UPDATE pac_subscriber_credentials SET secret=?", (b"corrupt",))
+            return send
+
+        with self.assertRaises(CredentialUnavailable):
+            self.identity.deliver_one("alpha", sender_factory=factory, now=NOW)
+        send.assert_not_called()
+        self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"), [("leased", 1)])
+
+    def test_dispatch_rejects_expired_lease_using_current_clock(self):
+        self.route_canonical_event()
+        send = Mock()
+        with patch("pac_webhook_keyway.time.time", side_effect=[NOW, NOW + 30]):
+            with self.assertRaisesRegex(CredentialUnavailable, "dispatch authorization"):
+                self.identity.deliver_one("alpha", sender_factory=Mock(return_value=send))
+        send.assert_not_called()
+        self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"), [("leased", 1)])
+
+    def test_a_reclaimed_job_cannot_dispatch_from_stale_attempt(self):
+        self.route_canonical_event()
+        stale_send = Mock()
+        current_send = Mock(return_value=True)
+
+        def factory(destination):
+            result = self.identity.deliver_one(
+                "alpha", sender_factory=Mock(return_value=current_send), now=NOW + 30
+            )
+            self.assertTrue(result["delivered"] and result["finalized"])
+            return stale_send
+
+        with self.assertRaisesRegex(CredentialUnavailable, "dispatch authorization"):
+            self.identity.deliver_one("alpha", sender_factory=factory, now=NOW)
+        stale_send.assert_not_called()
+        current_send.assert_called_once()
+        self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"), [("delivered", 2)])

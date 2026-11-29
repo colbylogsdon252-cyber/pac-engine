@@ -168,7 +168,33 @@ class WebhookKeyway:
         item = None if row is None else {
             "delivery_id":row[0],"event_id":row[1],"payload":row[2],
             "attempt":row[3]+1,"destination":row[4],"lease_until":now+lease_seconds}
+        if item is not None and authorize is not None:
+            item["subscription_id"] = row[5]
         return item, headers
+
+    def _dispatch_headers(self, tenant_id, item, now, wrapping_key_file):
+        # Rotation uses the same SQLite write lock. Sample the clock after
+        # acquiring it so time spent waiting cannot extend a stale lease.
+        require_private_database(self.path)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            timestamp = int(time.time()) if now is None else now
+            row = db.execute("""SELECT d.subscription_id
+                FROM pac_keyway_deliveries d JOIN pac_keyway_subscriptions s
+                  ON d.subscription_id=s.subscription_id AND d.tenant_id=s.tenant_id
+                WHERE d.tenant_id=? AND d.delivery_id=? AND d.state='leased'
+                    AND d.attempts=? AND d.lease_until=? AND d.lease_until>?
+                    AND d.subscription_id=? AND d.event_id=? AND d.payload=?
+                    AND s.destination=? AND s.enabled=1""",
+                (tenant_id, item["delivery_id"], item["attempt"], item["lease_until"],
+                 timestamp, item["subscription_id"], item["event_id"], item["payload"],
+                 item["destination"])).fetchone()
+            if row is None:
+                raise CredentialUnavailable("Managed dispatch authorization unavailable")
+            key_id, secret = _subscriber_signing_key(db, wrapping_key_file, tenant_id, row[0])
+            headers = signed_headers(item["event_id"], item["payload"], secret, timestamp=timestamp)
+            headers["X-PAC-Key-ID"] = key_id
+        return headers
 
     def finish(self, tenant_id, item, delivered, now=None):
         self.identity(tenant_id)
@@ -202,6 +228,15 @@ def _valid_managed_delivery(keyway, tenant_id, event_id, payload, destination):
     return True
 
 
+def _subscriber_signing_key(db, wrapping_key_file, tenant_id, subscriber):
+    row = db.execute("""SELECT key_id,secret FROM pac_subscriber_credentials
+        WHERE subscription_id=? AND tenant_id=? AND encrypted=1""", (subscriber, tenant_id)).fetchone()
+    if row is None:
+        raise CredentialUnavailable("Subscriber credential unavailable")
+    key_id, envelope = row
+    return key_id, unseal(wrapping_key_file, tenant_id, subscriber, key_id, envelope)
+
+
 def deliver_one(keyway, tenant_id, signing_secret=None, sender_factory=SecureWebhookSender,
                 now=None, *, wrapping_key_file=None):
     def authorize(db, subscriber, destination, event_id, payload, timestamp):
@@ -211,34 +246,34 @@ def deliver_one(keyway, tenant_id, signing_secret=None, sender_factory=SecureWeb
             require_private_database(keyway.path)
             if not _valid_managed_delivery(keyway, tenant_id, event_id, payload, destination):
                 raise CredentialUnavailable("Managed delivery binding unavailable")
-            row = db.execute("""SELECT key_id,secret FROM pac_subscriber_credentials
-                WHERE subscription_id=? AND tenant_id=? AND encrypted=1""", (subscriber, tenant_id)).fetchone()
-            if row is None:
-                raise CredentialUnavailable("Subscriber credential unavailable")
-            key_id, envelope = row
-            secret = unseal(wrapping_key_file, tenant_id, subscriber, key_id, envelope)
-            headers = signed_headers(event_id, payload, secret, timestamp=timestamp)
-            headers["X-PAC-Key-ID"] = key_id
-            return headers
+            # Validate before leasing, but defer signing to dispatch.
+            _subscriber_signing_key(db, wrapping_key_file, tenant_id, subscriber)
+            return None
         return signed_headers(event_id, payload, signing_secret, timestamp=timestamp)
 
-    # Authorize against the enabled subscription under the same write lock as
-    # rotation and revocation. A storage failure rolls back the delivery claim.
     try:
         if wrapping_key_file is not None:
             require_private_database(keyway.path)
         item, headers = keyway._claim(tenant_id, now, 30, authorize)
+        if item is None:
+            return None
+
+        try:
+            sender = sender_factory(item["destination"])
+        except Exception:
+            delivered = False
+        else:
+            if wrapping_key_file is not None:
+                headers = keyway._dispatch_headers(tenant_id, item, now, wrapping_key_file)
+            try:
+                delivered = sender(item["payload"], headers) is True
+            except Exception:
+                delivered = False
     except CredentialUnavailable:
         raise
     except (OSError, sqlite3.Error):
         pass
     else:
-        if item is None:
-            return None
-        try:
-            delivered = sender_factory(item["destination"])(item["payload"], headers) is True
-        except Exception:
-            delivered = False
         finalized = keyway.finish(tenant_id, item, delivered, now=now)
         return {"delivery_id": item["delivery_id"], "delivered": delivered, "finalized": finalized}
     raise CredentialUnavailable("Subscriber credential storage unavailable")

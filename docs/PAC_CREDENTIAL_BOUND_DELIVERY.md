@@ -45,3 +45,36 @@ sender creation.
 Receiver verification in a live deployment and rotation enforcement at
 dispatch remain outside this verification. A request already authorized
 or transmitted is subject to the existing in-flight delivery boundary.
+
+## Step 04 rotation enforcement at dispatch
+
+The claim validates the stored credential without generating a managed
+signature. After preparing the sender, the worker starts a new SQLite write
+transaction and checks the exact tenant, subscription, event, destination,
+and unexpired lease attempt. It reloads the active encrypted signing
+credential and signs using that key and its ID. A rotation committed before
+this authorization is reflected in the outgoing request, even when the job
+was previously leased. Retries also load the current credential.
+
+Dispatch authorization and rotation are serialized by SQLite on the same
+database. The transaction ends before the worker calls the trusted sender.
+If rotation happens after dispatch authorization, an already authorized
+request can still use the prior key. Receiver coordination and live
+transport acceptance remain separate work. If dispatch authorization fails
+after claim, no request is sent. The lease remains subject to its existing
+expiry and reclaim rules.
+
+### Step 04 verification
+
+Base commit: `f0acd02d11d1b74cfbc8f4d9534d741364fddf5f`.
+
+| Command | Result |
+| --- | --- |
+| `python -m unittest discover -s tests -p test_credential_bound_delivery.py -v` | 10 passed, including 5 new dispatch checks |
+| `python -m unittest discover -s tests -v` | 148 passed, 0 failed, 0 skipped |
+| `python scripts/pac_deployment_smoke.py` | Passed |
+| `git diff --check` | Passed |
+
+The simulated sender verifies the latest of multiple post-claim keys,
+rotation before retry, and sender denial with a corrupt replacement key,
+an expired lease, or a stale attempt after another worker reclaims the job.
