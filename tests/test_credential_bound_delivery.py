@@ -1,0 +1,154 @@
+"""Verify canonical event delivery with isolated subscriber signing credentials."""
+
+from contextlib import closing
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from pac_authoritative_event_router import AuthoritativeEventRouter
+from pac_integration_identity import IntegrationIdentity
+from pac_protected_execution import DurableExecutionStore
+from pac_subscriber_credentials import CredentialUnavailable
+from pac_webhook_keyway import deliver_one
+
+
+NOW = 9999999999
+
+
+class CredentialBoundDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.pac_database = root / "pac.db"
+        self.router = AuthoritativeEventRouter(self.pac_database, root / "integration.db")
+        self.keyway = self.router.keyway
+        key_file = root / "wrapping.key"
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as key:
+            key.write(os.urandom(32))
+        self.identity = IntegrationIdentity(self.keyway, key_file)
+        self.token = self.identity.issue_tenant("alpha")
+        self.destination = "https://example.com/alpha"
+        self.subscriber, self.key_id, self.secret = self.identity.enroll(
+            "alpha", self.token, self.destination
+        )
+
+    def route_canonical_event(self):
+        self.router.bind_subject("alpha", "execution_a")
+        execution = DurableExecutionStore(self.pac_database)
+        self.assertTrue(execution.claim("execution_a"))
+        execution.complete("execution_a", {"private": "unexported"})
+        with closing(sqlite3.connect(self.pac_database)) as db:
+            event_id = db.execute("SELECT event_id FROM pac_notification_outbox").fetchone()[0]
+        self.router.route_one("alpha", event_id)
+        return event_id
+
+    def sql(self, query, values=()):
+        with closing(self.keyway.connect()) as db:
+            return db.execute(query, values).fetchall()
+
+    def assert_dispatch_denied(self):
+        sender = Mock()
+        with self.assertRaises(CredentialUnavailable):
+            self.identity.deliver_one("alpha", sender_factory=sender, now=NOW)
+        sender.assert_not_called()
+        self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"),
+                         [("pending", 0)])
+
+    @staticmethod
+    def signature(secret, event_id, body):
+        message = f"{event_id}.{NOW}.{body}".encode()
+        return "sha256=" + hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+    def test_canonical_fanout_signs_with_the_matching_subscriber_key(self):
+        second_destination = "https://example.com/alpha-two"
+        _, second_key, second_secret = self.identity.enroll(
+            "alpha", self.token, second_destination
+        )
+        other_token = self.identity.issue_tenant("beta")
+        _, _, other_secret = self.identity.enroll(
+            "beta", other_token, "https://example.com/beta"
+        )
+        event_id = self.route_canonical_event()
+        self.assertEqual(self.router.route_one("alpha", event_id), 2)
+        captured = {}
+
+        def sender_factory(destination):
+            def send(payload, headers):
+                self.assertNotIn(destination, captured)
+                captured[destination] = payload, headers
+                return True
+            return send
+
+        for _ in range(2):
+            result = self.identity.deliver_one("alpha", sender_factory=sender_factory, now=NOW)
+            self.assertTrue(result["delivered"] and result["finalized"])
+        self.assertIsNone(self.identity.deliver_one("alpha", sender_factory=sender_factory, now=NOW))
+        self.assertIsNone(self.identity.deliver_one("beta", sender_factory=sender_factory, now=NOW))
+        self.assertEqual(set(captured), {self.destination, second_destination})
+
+        for destination, key_id, secret, other in (
+            (self.destination, self.key_id, self.secret, second_secret),
+            (second_destination, second_key, second_secret, self.secret),
+        ):
+            body, headers = captured[destination]
+            self.assertEqual(json.loads(body), {"event_type": "execution.completed",
+                                               "subject_id": "execution_a", "tenant_id": "alpha"})
+            self.assertEqual(headers["X-PAC-Key-ID"], key_id)
+            self.assertEqual(headers["X-PAC-Event-ID"], event_id)
+            self.assertEqual(headers["X-PAC-Timestamp"], str(NOW))
+            signature = headers["X-PAC-Signature"]
+            self.assertEqual(signature, self.signature(secret, event_id, body))
+            for wrong_key in (other, other_secret):
+                self.assertNotEqual(signature, self.signature(wrong_key, event_id, body))
+            self.assertNotEqual(signature, self.signature(secret, event_id, body + " "))
+            self.assertNotEqual(signature, self.signature(secret, "other", body))
+
+    def test_managed_queue_cannot_be_leased_without_credential_authorization(self):
+        self.route_canonical_event()
+        with self.assertRaises(CredentialUnavailable):
+            self.keyway.claim("alpha", now=NOW)
+        sender = Mock()
+        with self.assertRaises(CredentialUnavailable):
+            deliver_one(self.keyway, "alpha", b"fallback" * 4, sender, now=NOW)
+        sender.assert_not_called()
+        self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"),
+                         [("pending", 0)])
+
+    def test_invalid_persisted_payload_and_event_id_deny_delivery(self):
+        event_id = self.route_canonical_event()
+        original = self.sql("SELECT payload FROM pac_keyway_deliveries")[0][0]
+        for payload in ('{"tenant_id":"beta"}', '{"tenant_id":"beta","tenant_id":"alpha"}',
+                        "{", "[]", b'{"tenant_id":"alpha"}'):
+            with self.subTest(payload=payload):
+                self.sql("UPDATE pac_keyway_deliveries SET payload=?", (payload,))
+                self.assert_dispatch_denied()
+        self.sql("UPDATE pac_keyway_deliveries SET event_id=?,payload=?", ("invalid id", original))
+        self.assert_dispatch_denied()
+        self.sql("UPDATE pac_keyway_deliveries SET event_id=?", (event_id,))
+        sender = Mock(return_value=Mock(return_value=True))
+        self.assertTrue(self.identity.deliver_one("alpha", sender_factory=sender, now=NOW)["delivered"])
+
+    def test_invalid_persisted_destination_denies_delivery_before_claim(self):
+        self.route_canonical_event()
+        # Simulate persisted corruption outside the trusted host boundary.
+        self.sql("DROP TRIGGER pac_managed_subscription_identity")
+        self.sql("UPDATE pac_keyway_subscriptions SET destination='http://example.com/alpha'")
+        self.assert_dispatch_denied()
+
+    def test_missing_or_rebound_credential_never_authorizes_a_canonical_event(self):
+        self.route_canonical_event()
+        other, _, _ = self.identity.enroll("alpha", self.token, "https://example.com/other")
+        self.sql("UPDATE pac_subscriber_credentials SET secret=(SELECT secret FROM "
+                 "pac_subscriber_credentials WHERE subscription_id=?) WHERE subscription_id=?",
+                 (other, self.subscriber))
+        self.assert_dispatch_denied()
+        self.sql("DELETE FROM pac_subscriber_credentials WHERE subscription_id=?", (self.subscriber,))
+        self.assert_dispatch_denied()

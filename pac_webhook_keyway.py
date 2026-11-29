@@ -20,6 +20,19 @@ def _is_managed(db):
         'pac_enrollment_audit', 'pac_managed_subscription_identity') LIMIT 1""").fetchone() is not None
 
 
+def _unique_event_fields(pairs):
+    parsed = dict(pairs)
+    if len(parsed) != len(pairs):
+        raise ValueError("Duplicate event fields")
+    return parsed
+
+
+def _require_payload_tenant(tenant_id, payload, *, fields_hook=None):
+    event = json.loads(payload, object_pairs_hook=fields_hook)
+    if not isinstance(event, dict) or event.get("tenant_id") != tenant_id:
+        raise PermissionError("Event tenant mismatch")
+
+
 def _record_enrollment_event(db, event, operation, reason=None):
     """Store fixed operation codes only, with no caller-provided fields."""
     db.execute("""INSERT INTO pac_enrollment_audit (event, operation, reason, occurred_at)
@@ -112,9 +125,7 @@ class WebhookKeyway:
         self.identity(event_id)
         if tenant_id != verified_tenant_id:
             raise PermissionError("Tenant attribution not verified")
-        event = json.loads(payload)
-        if not isinstance(event, dict) or event.get("tenant_id") != tenant_id:
-            raise PermissionError("Event tenant mismatch")
+        _require_payload_tenant(tenant_id, payload)
         now = int(time.time())
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -138,6 +149,8 @@ class WebhookKeyway:
         headers = None
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if authorize is None and _is_managed(db):
+                raise CredentialUnavailable("Managed delivery requires subscriber authorization")
             row = db.execute("""SELECT d.delivery_id,d.event_id,d.payload,d.attempts,s.destination,d.subscription_id
                 FROM pac_keyway_deliveries d JOIN pac_keyway_subscriptions s
                 ON d.subscription_id=s.subscription_id AND d.tenant_id=s.tenant_id
@@ -147,7 +160,7 @@ class WebhookKeyway:
                 ORDER BY d.rowid LIMIT 1""", (tenant_id,now,now)).fetchone()
             if row:
                 if authorize is not None:
-                    headers = authorize(db, row[5], row[1], row[2], now)
+                    headers = authorize(db, row[5], row[4], row[1], row[2], now)
                 db.execute("""UPDATE pac_keyway_deliveries SET state='leased',
                     attempts=attempts+1,lease_until=? WHERE delivery_id=?""",
                     (now+lease_seconds,row[0]))
@@ -176,13 +189,28 @@ class WebhookKeyway:
             return changed == 1
 
 
+def _valid_managed_delivery(keyway, tenant_id, event_id, payload, destination):
+    try:
+        keyway.identity(event_id)
+        if not isinstance(payload, str):
+            return False
+        payload.encode("utf-8")
+        _require_payload_tenant(tenant_id, payload, fields_hook=_unique_event_fields)
+        validate_destination(destination)
+    except (ValueError, PermissionError, RecursionError):
+        return False
+    return True
+
+
 def deliver_one(keyway, tenant_id, signing_secret=None, sender_factory=SecureWebhookSender,
                 now=None, *, wrapping_key_file=None):
-    def authorize(db, subscriber, event_id, payload, timestamp):
+    def authorize(db, subscriber, destination, event_id, payload, timestamp):
         if _is_managed(db) or wrapping_key_file is not None:
             if wrapping_key_file is None or signing_secret is not None:
                 raise CredentialUnavailable("Subscriber credential unavailable")
             require_private_database(keyway.path)
+            if not _valid_managed_delivery(keyway, tenant_id, event_id, payload, destination):
+                raise CredentialUnavailable("Managed delivery binding unavailable")
             row = db.execute("""SELECT key_id,secret FROM pac_subscriber_credentials
                 WHERE subscription_id=? AND tenant_id=? AND encrypted=1""", (subscriber, tenant_id)).fetchone()
             if row is None:
