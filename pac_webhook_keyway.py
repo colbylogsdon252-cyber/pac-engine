@@ -3,7 +3,7 @@
 Integrators provision a dedicated database and explicit tenant-bound event source.
 Legacy events without verified tenant attribution are rejected.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 import sqlite3
@@ -12,6 +12,18 @@ import uuid
 from pac_webhook_worker import SecureWebhookSender, validate_destination
 from pac_notification_outbox import signed_headers
 from pac_subscriber_credentials import CredentialUnavailable, require_private_database, unseal
+
+
+def _is_managed(db):
+    return db.execute("""SELECT 1 FROM sqlite_schema WHERE name IN (
+        'pac_integration_identity', 'pac_subscriber_credentials',
+        'pac_enrollment_audit', 'pac_managed_subscription_identity') LIMIT 1""").fetchone() is not None
+
+
+def _record_enrollment_event(db, event, operation, reason=None):
+    """Store fixed operation codes only, with no caller-provided fields."""
+    db.execute("""INSERT INTO pac_enrollment_audit (event, operation, reason, occurred_at)
+        VALUES (?, ?, ?, ?)""", (event, operation, reason, int(time.time())))
 
 
 class WebhookKeyway:
@@ -54,12 +66,26 @@ class WebhookKeyway:
             raise ValueError("Invalid identifier")
         return value
 
+    @contextmanager
+    def _standalone_management(self, operation):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not _is_managed(db):
+                yield db
+                return
+            require_private_database(self.path)
+            if db.execute("""SELECT 1 FROM sqlite_schema WHERE type='table'
+                AND name='pac_enrollment_audit'""").fetchone():
+                _record_enrollment_event(db, "authorization_denied", operation, "managed_database")
+                _record_enrollment_event(db, "unauthorized_management_attempt",
+                                        operation, "managed_database")
+        raise PermissionError("Use authenticated subscriber management")
+
     def provision(self, tenant_id, destination):
         """Trusted host must authenticate the tenant before calling this method."""
         self.identity(tenant_id)
         validate_destination(destination)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._standalone_management("standalone_provision") as db:
             db.execute("""INSERT OR IGNORE INTO pac_keyway_subscriptions
                 (subscription_id,tenant_id,destination) VALUES (?,?,?)""",
                 (str(uuid.uuid4()),tenant_id,destination))
@@ -71,8 +97,7 @@ class WebhookKeyway:
     def revoke(self, tenant_id, subscription_id):
         self.identity(tenant_id)
         self.identity(subscription_id)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._standalone_management("standalone_revoke") as db:
             changed = db.execute("""UPDATE pac_keyway_subscriptions SET enabled=0
                 WHERE tenant_id=? AND subscription_id=?""", (tenant_id,subscription_id)).rowcount
             db.execute("""UPDATE pac_keyway_deliveries SET state='dead'
@@ -154,9 +179,7 @@ class WebhookKeyway:
 def deliver_one(keyway, tenant_id, signing_secret=None, sender_factory=SecureWebhookSender,
                 now=None, *, wrapping_key_file=None):
     def authorize(db, subscriber, event_id, payload, timestamp):
-        managed = db.execute("""SELECT 1 FROM sqlite_schema WHERE type='table'
-            AND name IN ('pac_integration_identity', 'pac_subscriber_credentials')""").fetchone()
-        if managed or wrapping_key_file is not None:
+        if _is_managed(db) or wrapping_key_file is not None:
             if wrapping_key_file is None or signing_secret is not None:
                 raise CredentialUnavailable("Subscriber credential unavailable")
             require_private_database(keyway.path)

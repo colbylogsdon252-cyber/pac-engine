@@ -87,6 +87,9 @@ jobs:
       - name: Subscriber credential storage security
         run: python -m unittest discover -s tests -p test_subscriber_credentials.py -v
 
+      - name: Managed enrollment identity security
+        run: python -m unittest discover -s tests -p test_enrollment_identity.py -v
+
       - name: Canonical tenant event attribution regression
         run: python -m unittest tests.test_authoritative_event_router -v
 
