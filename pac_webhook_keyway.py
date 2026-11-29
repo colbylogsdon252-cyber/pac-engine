@@ -20,6 +20,11 @@ def _is_managed(db):
         'pac_enrollment_audit', 'pac_managed_subscription_identity') LIMIT 1""").fetchone() is not None
 
 
+def _has_keyway_schema(db):
+    return _is_managed(db) or db.execute("""SELECT 1 FROM sqlite_schema
+        WHERE name IN ('pac_keyway_subscriptions', 'pac_keyway_deliveries') LIMIT 1""").fetchone() is not None
+
+
 def _unique_event_fields(pairs):
     parsed = dict(pairs)
     if len(parsed) != len(pairs):
@@ -64,6 +69,11 @@ class WebhookKeyway:
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         try:
+            if db.execute("""SELECT 1 FROM sqlite_schema WHERE name IN (
+                'pac_notification_outbox', 'pac_execution_state', 'pac_external_effect',
+                'pac_redispatch_authorization', 'pac_subject_tenants',
+                'pac_tenant_event_exports') LIMIT 1""").fetchone():
+                raise ValueError("Webhook keyway requires a dedicated database")
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
         except BaseException:

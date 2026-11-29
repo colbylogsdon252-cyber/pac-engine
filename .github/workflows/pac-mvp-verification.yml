@@ -93,6 +93,9 @@ jobs:
       - name: Credential-bound delivery security
         run: python -m unittest discover -s tests -p test_credential_bound_delivery.py -v
 
+      - name: Optional integration boundary
+        run: python -m unittest discover -s tests -p test_optional_integration_boundary.py -v
+
       - name: Canonical tenant event attribution regression
         run: python -m unittest tests.test_authoritative_event_router -v
 
