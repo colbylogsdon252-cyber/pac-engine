@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -29,11 +31,11 @@ class CredentialBoundDeliveryTests(unittest.TestCase):
         self.pac_database = root / "pac.db"
         self.router = AuthoritativeEventRouter(self.pac_database, root / "integration.db")
         self.keyway = self.router.keyway
-        key_file = root / "wrapping.key"
-        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self.key_file = root / "wrapping.key"
+        fd = os.open(self.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as key:
             key.write(os.urandom(32))
-        self.identity = IntegrationIdentity(self.keyway, key_file)
+        self.identity = IntegrationIdentity(self.keyway, self.key_file)
         self.token = self.identity.issue_tenant("alpha")
         self.destination = "https://example.com/alpha"
         self.subscriber, self.key_id, self.secret = self.identity.enroll(
@@ -233,3 +235,84 @@ class CredentialBoundDeliveryTests(unittest.TestCase):
         stale_send.assert_not_called()
         current_send.assert_called_once()
         self.assertEqual(self.sql("SELECT state,attempts FROM pac_keyway_deliveries"), [("delivered", 2)])
+
+    def test_revocation_after_claim_blocks_dispatch_and_clears_lease(self):
+        self.route_canonical_event()
+        send = Mock()
+
+        def factory(destination):
+            self.assertEqual(self.sql("SELECT state,lease_until FROM pac_keyway_deliveries"),
+                             [("leased", NOW + 30)])
+            self.identity.revoke("alpha", self.token, self.subscriber)
+            return send
+
+        with self.assertRaisesRegex(CredentialUnavailable, "dispatch authorization"):
+            self.identity.deliver_one("alpha", sender_factory=factory, now=NOW)
+        send.assert_not_called()
+        self.assertEqual(self.sql("SELECT state,lease_until FROM pac_keyway_deliveries"),
+                         [("dead", None)])
+        self.assertEqual(self.sql("SELECT key_id FROM pac_subscriber_credentials"), [])
+        self.assertIsNone(self.identity.deliver_one("alpha", sender_factory=Mock(), now=NOW + 30))
+
+    def test_revocation_after_dispatch_authorization_fences_sender_result(self):
+        self.identity.revoke("alpha", self.token, self.subscriber)
+        for delivered in (True, False):
+            with self.subTest(delivered=delivered):
+                destination = f"https://example.com/{delivered}"
+                subscriber, _, _ = self.identity.enroll("alpha", self.token, destination)
+                payload = '{"tenant_id":"alpha"}'
+                event_id = f"authorized-{delivered}"
+                self.keyway.enqueue_verified("alpha", event_id, payload, "alpha")
+
+                def send(body, headers):
+                    self.assertEqual(headers["X-PAC-Event-ID"], event_id)
+                    self.identity.revoke("alpha", self.token, subscriber)
+                    return delivered
+
+                result = self.identity.deliver_one("alpha", sender_factory=lambda _: send, now=NOW)
+                self.assertEqual((result["delivered"], result["finalized"]), (delivered, False))
+                self.assertEqual(self.sql("""SELECT state,lease_until FROM pac_keyway_deliveries
+                    WHERE subscription_id=?""", (subscriber,)), [("dead", None)])
+
+    def test_revocation_survives_restart_without_blocking_sibling(self):
+        sibling_destination = "https://example.com/sibling"
+        sibling, sibling_key, _ = self.identity.enroll("alpha", self.token, sibling_destination)
+        event = self.route_canonical_event()
+        self.identity.revoke("alpha", self.token, self.subscriber)
+        child = """
+import sys
+from pac_integration_identity import IntegrationIdentity
+from pac_webhook_keyway import WebhookKeyway
+
+def factory(destination):
+    assert destination == sys.argv[3]
+    def send(payload, headers):
+        assert headers["X-PAC-Key-ID"] == sys.argv[4]
+        return True
+    return send
+
+identity = IntegrationIdentity(WebhookKeyway(sys.argv[1]), sys.argv[2])
+result = identity.deliver_one("alpha", sender_factory=factory, now=9999999999)
+assert result["delivered"] and result["finalized"]
+assert identity.deliver_one("alpha", sender_factory=factory, now=9999999999) is None
+"""
+        subprocess.run([sys.executable, "-c", child, self.keyway.path, str(self.key_file),
+                        sibling_destination, sibling_key], timeout=20, check=True)
+        self.assertEqual(self.sql("SELECT subscription_id FROM pac_subscriber_credentials"),
+                         [(sibling,)])
+        self.assertEqual(dict(self.sql("""SELECT subscription_id,state FROM pac_keyway_deliveries
+            WHERE event_id=?""", (event,))), {self.subscriber: "dead", sibling: "delivered"})
+        self.assertEqual(self.sql("""SELECT COUNT(*) FROM pac_enrollment_audit
+            WHERE event='subscriber_revoked'"""), [(1,)])
+
+    def test_failed_credential_removal_rolls_back_revocation(self):
+        self.route_canonical_event()
+        self.sql("""CREATE TRIGGER keep_credential BEFORE DELETE ON pac_subscriber_credentials
+            BEGIN SELECT RAISE(IGNORE); END""")
+        with self.assertRaises(CredentialUnavailable):
+            self.identity.revoke("alpha", self.token, self.subscriber)
+        self.assertEqual(self.sql("SELECT enabled FROM pac_keyway_subscriptions"), [(1,)])
+        self.assertEqual(self.sql("SELECT key_id FROM pac_subscriber_credentials"), [(self.key_id,)])
+        self.assertEqual(self.sql("SELECT state FROM pac_keyway_deliveries"), [("pending",)])
+        self.assertEqual(self.sql("""SELECT COUNT(*) FROM pac_enrollment_audit
+            WHERE event='subscriber_revoked'"""), [(0,)])

@@ -205,6 +205,7 @@ class IntegrationIdentity:
         return key_id, secret
 
     def revoke(self, tenant_id, token, subscriber):
+        """Atomically retire the subscription, credential, and outstanding leases."""
         with self._operation("revoke", "subscriber_revoked") as db:
             self.authenticate(db, tenant_id, token)
             self._identifier(subscriber)
@@ -216,8 +217,10 @@ class IntegrationIdentity:
                 )""", (subscriber, tenant_id)).rowcount
             if changed != 1:
                 raise EnrollmentDenied("subscriber_unavailable")
-            db.execute("DELETE FROM pac_subscriber_credentials WHERE subscription_id=? AND tenant_id=?",
-                       (subscriber, tenant_id))
-            db.execute("""UPDATE pac_keyway_deliveries SET state='dead'
+            removed = db.execute("""DELETE FROM pac_subscriber_credentials
+                WHERE subscription_id=? AND tenant_id=?""", (subscriber, tenant_id)).rowcount
+            if removed != 1:
+                raise CredentialUnavailable("Subscriber credential revocation unavailable")
+            db.execute("""UPDATE pac_keyway_deliveries SET state='dead',lease_until=NULL
                 WHERE subscription_id=? AND tenant_id=? AND state IN ('pending','leased')""",
                 (subscriber, tenant_id))

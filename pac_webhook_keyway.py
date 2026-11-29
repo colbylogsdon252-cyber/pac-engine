@@ -173,8 +173,8 @@ class WebhookKeyway:
         return item, headers
 
     def _dispatch_headers(self, tenant_id, item, now, wrapping_key_file):
-        # Rotation uses the same SQLite write lock. Sample the clock after
-        # acquiring it so time spent waiting cannot extend a stale lease.
+        # Rotation and revocation use the same SQLite write lock. Sample the
+        # clock after acquiring it so lock contention cannot extend a lease.
         require_private_database(self.path)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")

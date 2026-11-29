@@ -78,3 +78,35 @@ Base commit: `f0acd02d11d1b74cfbc8f4d9534d741364fddf5f`.
 The simulated sender verifies the latest of multiple post-claim keys,
 rotation before retry, and sender denial with a corrupt replacement key,
 an expired lease, or a stale attempt after another worker reclaims the job.
+
+## Step 05 revocation enforcement
+
+Subscriber revocation uses the same SQLite write lock as claim, dispatch
+authorization, and finalization. Its transaction disables the subscription,
+requires removal of its bound signing credential, retires pending and
+leased deliveries, clears their lease deadlines, and records the existing
+revocation audit event. Failure rolls back the operation. Other
+subscriptions and terminal delivery records retain their state.
+
+A revocation committed before dispatch authorization blocks the sender,
+including when the worker already held a lease. If authorization happened
+first, the already authorized send may still occur. Neither a successful
+nor a failed response can finalize or requeue that revoked job. A request
+already sent cannot be recalled. These checks exercise local state and
+simulated transport; live receiver behavior is outside this verification.
+
+### Step 05 verification
+
+Base commit: `a18aa01949979f2f5b4d6862b2b09b49c4ac7cbe`.
+
+| Command | Result |
+| --- | --- |
+| `python -m unittest discover -s tests -p test_credential_bound_delivery.py -v` | 14 passed, 0 failed, 0 skipped |
+| `python -m unittest discover -s tests -v` | 152 passed, 0 failed, 0 skipped |
+| `python scripts/pac_deployment_smoke.py` | Passed |
+| `git diff --check` | Passed |
+
+The four new tests covered revocation between claim and dispatch, success
+and failure responses after dispatch authorization, persistent denial after
+a fresh process starts while a sibling can still send, and transactional
+rollback when credential removal does not occur.
