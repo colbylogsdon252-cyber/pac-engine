@@ -4,20 +4,33 @@ Only a trusted host may register immutable subject ownership. The host is
 responsible for authenticating the tenant and binding subject IDs before use.
 This module does not accept tenant IDs from event payloads as authority.
 """
+from contextlib import closing
 import json
+import os
 import sqlite3
 import time
 import uuid
 
-from pac_webhook_keyway import WebhookKeyway
+from pac_webhook_keyway import WebhookKeyway, _has_keyway_schema
 from pac_atomic_events import ensure_table
+
+
+def _same_database(first, second):
+    if os.path.realpath(first) == os.path.realpath(second):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return False
 
 
 class AuthoritativeEventRouter:
     def __init__(self, pac_database, keyway_database):
         self.pac_database = str(pac_database)
-        self.keyway = WebhookKeyway(keyway_database)
-        with self.connect() as db:
+        if _same_database(self.pac_database, keyway_database):
+            raise ValueError("PAC event routing requires separate databases")
+        with closing(self.connect()) as db:
+            self.keyway = WebhookKeyway(keyway_database)
             ensure_table(db)
             db.execute("""CREATE TABLE IF NOT EXISTS pac_subject_tenants (
                 subject_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL)""")
@@ -27,8 +40,14 @@ class AuthoritativeEventRouter:
 
     def connect(self):
         db = sqlite3.connect(self.pac_database, timeout=15, isolation_level=None)
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=FULL")
+        try:
+            if _has_keyway_schema(db):
+                raise ValueError("PAC event routing requires a separate canonical database")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+        except BaseException:
+            db.close()
+            raise
         return db
 
     def bind_subject(self, tenant_id, subject_id):

@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from pac_notification_outbox import NotificationOutbox, dispatch_one
 
 
-def read_owner_secret(path: str) -> bytes:
+def read_owner_secret(path: str, *, exact_length: int | None = None) -> bytes:
     if not path:
         raise ValueError("Signing key file is required")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -27,10 +27,14 @@ def read_owner_secret(path: str) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
             raise ValueError("Signing key must be an owner-only regular file")
+        if exact_length is not None and (stat.S_IMODE(st.st_mode) not in (0o400, 0o600)
+                                         or st.st_size != exact_length):
+            raise ValueError("Invalid signing key file")
         if not 32 <= st.st_size <= 4096:
             raise ValueError("Invalid signing key length")
         secret = os.read(fd, 4097)
-        if not 32 <= len(secret) <= 4096:
+        if not 32 <= len(secret) <= 4096 or (
+                exact_length is not None and len(secret) != exact_length):
             raise ValueError("Invalid signing key length")
         return secret
     finally:

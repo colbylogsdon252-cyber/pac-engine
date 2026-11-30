@@ -9,6 +9,9 @@ description = "PAC canonical validation CLI (not an execution authorization tool
 requires-python = ">=3.10"
 dependencies = []
 
+[project.optional-dependencies]
+subscriber-credentials = ["cryptography>=42"]
+
 [project.scripts]
 pac = "pac_entrypoint:main"
 

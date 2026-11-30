@@ -23,6 +23,7 @@ on:
       - expansion-v5-secure-webhook-worker
       - expansion-v6-tenant-webhook-routing
       - expansion-v6-final-authoritative-routing
+      - release-integration-hardening
       - main
   pull_request:
     branches:
@@ -45,6 +46,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install fastapi uvicorn requests httpx2 setuptools wheel
+          python -m pip install '.[subscriber-credentials]'
 
       - name: Proof token regression
         run: python -m unittest tests.test_proof_token_execution_binding -v
@@ -81,6 +83,18 @@ jobs:
 
       - name: Optional tenant webhook keyway regression
         run: python -m unittest tests.test_webhook_keyway -v
+
+      - name: Subscriber credential storage security
+        run: python -m unittest discover -s tests -p test_subscriber_credentials.py -v
+
+      - name: Managed enrollment identity security
+        run: python -m unittest discover -s tests -p test_enrollment_identity.py -v
+
+      - name: Credential-bound delivery security
+        run: python -m unittest discover -s tests -p test_credential_bound_delivery.py -v
+
+      - name: Optional integration boundary
+        run: python -m unittest discover -s tests -p test_optional_integration_boundary.py -v
 
       - name: Canonical tenant event attribution regression
         run: python -m unittest tests.test_authoritative_event_router -v
