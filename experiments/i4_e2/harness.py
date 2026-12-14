@@ -185,7 +185,6 @@ def run():
     evidence["started"] = int(time.time())
     evidence["dependencies"] = {n: importlib.metadata.version(n) for n in ("fastapi", "uvicorn", "pydantic")}
     records = evidence["records"]
-    expected_cases = []
     def record(name, ok, **details):
         records.append({"case": name, "pass": bool(ok), **details})
     for index, (name, states, expected) in enumerate(predicate_cases()):
@@ -276,7 +275,9 @@ def run():
     expected_cases += ["missing-bearer", "wrong-bearer", "malformed", "non-object",
                        "repeat", "missing-key", "unavailable"]
     bundle = dict(evidence, records=mandatory, records_sha256=digest(mandatory))
-    evidence["records_sha256"] = bundle["records_sha256"]
+    evidence["mandatory_records_sha256"] = bundle["records_sha256"]
+    evidence["records_sha256"] = digest(records)
+    evidence["expected_cases"] = expected_cases
     evidence["predicates"] = assess_evidence(bundle, evidence["identity"], expected_cases, evidence["ended"])
     evidence["eligible"], evidence["required_pass"] = evaluate(evidence["predicates"])
     return evidence
