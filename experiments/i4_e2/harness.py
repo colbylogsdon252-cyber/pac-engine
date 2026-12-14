@@ -103,8 +103,8 @@ def cases():
     for src, dst in EDGES:
         yield "edge:" + src + ":" + dst, dict(fixture(), current_state=src,
               requested_state=dst), 200, True, None
-    yield "schema", dict(fixture(), action="true"), 400, False, "schema"
-    yield "nested", dict(fixture(), target={"id": 1, "type": "test"}), 400, False, "schema"
+    yield "schema", dict(fixture(), action="true"), 422, False, "validation"
+    yield "nested", dict(fixture(), target={"id": 1, "type": "test"}), 422, False, "validation"
     yield "expired", dict(fixture(), proof_timestamp=int(time.time())-600), 400, False, "temporal"
     yield "future", dict(fixture(), proof_timestamp=int(time.time())+600), 400, False, "temporal"
     yield "identity", dict(fixture(), current_state_id="s2"), 400, False, "temporal"
@@ -128,6 +128,24 @@ def canonical_match(status, body, expected_status, valid, category):
                     and c["message"] == e and c["category"] == category
                     and type(c["code"]) is str and type(c["severity"]) is str
                     for e, c in zip(errors, classes)))
+
+
+STRUCTURAL_ERRORS = {
+    "schema": ("payload.action_must_be_bool", "payload.action must be bool"),
+    "nested": ("payload.target.id_must_be_string", "payload.target.id must be string"),
+}
+
+
+def structural_match(name, status, body):
+    code, message = STRUCTURAL_ERRORS[name]
+    return status == 422 and body == {
+        "valid": False, "errors": [message],
+        "error_classification": [{"code": code, "category": "validation",
+                                  "severity": "medium", "message": message}]}
+
+
+def framework_match(status, body, expected):
+    return status == expected and type(body) is dict and set(body) == {"detail"}
 
 
 def direct(payload):
@@ -235,7 +253,8 @@ def run():
                               and any(body and body.get("errors") == [
                                   f"temporal.proof_expired: age_seconds={a}, max_age_seconds=300"]
                                       for a in ages))
-                record(name, canonical_match(actual, body, status, valid, category) and parity,
+                record(name, canonical_match(actual, body, status, valid, category) and parity
+                       and (name not in STRUCTURAL_ERRORS or structural_match(name, actual, body)),
                        payload=payload, expected_status=status, status=actual, response=body, parity=parity)
             for name, credential, payload, raw, expected in (
                 ("missing-bearer", None, fixture(), False, 401),
@@ -243,8 +262,8 @@ def run():
                 ("malformed", key, "{", True, 422),
                 ("non-object", key, [1], False, 422)):
                 status, body = request(port, credential, payload, raw)
-                record(name, status == expected and type(body) is dict and set(body) == {"detail"},
-                       status=status, expected_status=expected)
+                record(name, framework_match(status, body, expected),
+                       status=status, expected_status=expected, response=body)
             for name, payload in (
                 ("exploratory-bool-timestamp", dict(fixture(), proof_timestamp=True)),
                 ("exploratory-malformed-state", dict(fixture(), current_state=[]))):
