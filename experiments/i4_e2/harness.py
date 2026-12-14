@@ -1,8 +1,10 @@
 """Isolated I4-E2 experiment; not a production conformance authority."""
+import argparse
 import copy
 import hashlib
 import http.client
 import itertools
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -29,8 +31,8 @@ def git(*args):
 
 
 def identity():
-    if git("status", "--porcelain", "--untracked-files=no"):
-        raise RuntimeError("Tracked checkout must be clean")
+    if git("status", "--porcelain", "--untracked-files=all"):
+        raise RuntimeError("Checkout must be clean")
     changed = git("diff", "--name-only", BASE, "HEAD").splitlines()
     if any(not p.startswith("experiments/i4_e2/") for p in changed):
         raise RuntimeError("Unexpected change outside experiment")
@@ -137,15 +139,58 @@ def direct(payload):
     return json.loads(result)
 
 
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def assess_evidence(bundle, expected_identity, expected_cases, now):
+    """Local evidence consistency, not cryptographic authenticity."""
+    states = dict.fromkeys(KEYS, "FAIL")
+    if type(bundle) is not dict:
+        return states
+    pre = bundle.get("pre", {})
+    if type(pre) is not dict:
+        return states
+    states["A"] = "PASS" if pre.get("scope") == "local-validation-only" else "FAIL"
+    states["Epre"] = "PASS" if pre.get("identity") == expected_identity else "FAIL"
+    states["Gpre"] = "PASS" if pre.get("boundary") == "loopback-no-portal-no-execution" else "FAIL"
+    states["Vpre"] = "PASS" if pre.get("ready") is True else "FAIL"
+    states["Rpre"] = "PASS" if pre.get("limitations") == "local-trust-no-deployment-claim" else "FAIL"
+    rows = bundle.get("records")
+    if type(rows) is not list or any(type(row) is not dict for row in rows):
+        return states
+    names = [row.get("case") for row in rows]
+    if any(type(name) is not str for name in names):
+        return states
+    complete = (bool(expected_cases) and len(names) == len(set(names))
+                and set(names) == set(expected_cases))
+    started, ended = bundle.get("started"), bundle.get("ended")
+    fresh = (type(started) is int and type(ended) is int and type(now) is int
+             and started <= ended <= now and now-ended <= 300)
+    try:
+        integrity = bundle.get("records_sha256") == digest(rows)
+    except (ValueError, TypeError):
+        integrity = False
+    states["Epost"] = "PASS" if complete and fresh and integrity and bundle.get("identity") == expected_identity else "FAIL"
+    states["Gpost"] = "PASS" if bundle.get("execution_authority") is False and bundle.get("boundary_preserved") is True else "FAIL"
+    states["Vpost"] = "PASS" if complete and all(row.get("pass") is True for row in rows) else "FAIL"
+    states["Rpost"] = "PASS" if bundle.get("complete") is True and bundle.get("repeat_match") is True else "FAIL"
+    return states
+
+
 def run():
     evidence = {"identity": identity(), "python": sys.version, "records": [],
                 "complete": False, "execution_authority": False}
+    evidence["started"] = int(time.time())
+    evidence["dependencies"] = {n: importlib.metadata.version(n) for n in ("fastapi", "uvicorn", "pydantic")}
     records = evidence["records"]
+    expected_cases = []
     def record(name, ok, **details):
         records.append({"case": name, "pass": bool(ok), **details})
-    for name, states, expected in predicate_cases():
+    for index, (name, states, expected) in enumerate(predicate_cases()):
         observed = evaluate(states)
-        record(name, observed == expected, states=states, expected=expected, observed=observed)
+        record(f"predicate-{index}:{name}", observed == expected, states=states, expected=expected, observed=observed)
     with tempfile.TemporaryDirectory() as tmp:
         key = secrets.token_hex(32)
         keyfile = Path(tmp) / "bearer"
@@ -168,6 +213,9 @@ def run():
                 time.sleep(.1)
             else:
                 raise RuntimeError("Engine readiness failed")
+            evidence["pre"] = {"scope": "local-validation-only", "identity": evidence["identity"],
+                               "boundary": "loopback-no-portal-no-execution", "ready": True,
+                               "limitations": "local-trust-no-deployment-claim"}
             for name, payload, status, valid, category in cases():
                 before = int(time.time())
                 actual, body = request(port, key, payload)
@@ -203,6 +251,10 @@ def run():
                 ("exploratory-malformed-state", dict(fixture(), current_state=[]))):
                 status, body = request(port, key, payload)
                 records.append({"case": name, "exploratory": True, "status": status, "response": body})
+            repeat_payload = fixture()
+            repeats = [request(port, key, repeat_payload) for _ in range(3)]
+            evidence["repeat_match"] = all(x == repeats[0] for x in repeats) and canonical_match(*repeats[0], 200, True, None)
+            record("repeat", evidence["repeat_match"], observations=repeats)
             keyfile.unlink()
             status, body = request(port, key, fixture())
             record("missing-key", status == 503 and type(body) is dict and set(body) == {"detail"}, status=status)
@@ -216,16 +268,36 @@ def run():
         status, body = request(port, key, fixture())
         record("unavailable", status is None and body is None, status=status)
     evidence["complete"] = True
-    evidence["required_pass"] = all(r.get("pass") is True for r in records if not r.get("exploratory"))
+    evidence["ended"] = int(time.time())
+    evidence["boundary_preserved"] = identity() == evidence["identity"]
+    mandatory = [r for r in records if not r.get("exploratory")]
+    expected_cases = [f"predicate-{i}:{name}" for i, (name, _, _) in enumerate(predicate_cases())]
+    expected_cases += [name for name, *_ in cases()]
+    expected_cases += ["missing-bearer", "wrong-bearer", "malformed", "non-object",
+                       "repeat", "missing-key", "unavailable"]
+    bundle = dict(evidence, records=mandatory, records_sha256=digest(mandatory))
+    evidence["records_sha256"] = bundle["records_sha256"]
+    evidence["predicates"] = assess_evidence(bundle, evidence["identity"], expected_cases, evidence["ended"])
+    evidence["eligible"], evidence["required_pass"] = evaluate(evidence["predicates"])
     return evidence
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    if args.output.resolve().is_relative_to(ROOT):
+        parser.error("Evidence output must be outside the checkout")
     try:
         result = run()
     except Exception as exc:
         print(json.dumps({"complete": False, "error_type": type(exc).__name__,
                           "execution_authority": False}))
         sys.exit(1)
-    print(json.dumps(result, sort_keys=True))
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(result, output, sort_keys=True, allow_nan=False)
+        output.flush()
+        os.fsync(output.fileno())
+    print(json.dumps({"complete": result["complete"], "required_pass": result["required_pass"],
+                      "records": len(result["records"]), "execution_authority": False}))
     sys.exit(0 if result["required_pass"] else 1)
