@@ -58,6 +58,27 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse(h.canonical_match(400, {"valid": False}, 200, True, None))
         self.assertFalse(h.canonical_match(200, dict(valid, proof_token="injected"), 200, True, None))
 
+    def test_structural_oracle_regression(self):
+        expected = {
+            "schema": "payload.action must be bool",
+            "nested": "payload.target.id must be string",
+        }
+        fixtures = {name: (status, valid, category) for name, _, status, valid, category in h.cases()}
+        for name, msg in expected.items():
+            self.assertEqual(fixtures[name], (422, False, "validation"))
+            body = {"valid": False, "errors": [msg], "error_classification": [
+                {"code": msg.replace(" ", "_"), "category": "validation",
+                 "severity": "medium", "message": msg}]}
+            self.assertTrue(h.structural_match(name, 422, body))
+            self.assertFalse(h.structural_match(name, 400, body))
+            self.assertFalse(h.framework_match(422, body, 422))
+            self.assertTrue(h.framework_match(422, {"detail": []}, 422))
+            self.assertFalse(h.structural_match(name, 422, {"detail": []}))
+            for field in ("code", "category", "severity", "message"):
+                bad = copy.deepcopy(body)
+                bad["error_classification"][0][field] = "wrong"
+                self.assertFalse(h.structural_match(name, 422, bad))
+
     def test_fixture_inventory(self):
         self.assertEqual(len(list(h.cases())), 14)
         self.assertEqual(len(h.EDGES), 6)
