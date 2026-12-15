@@ -7,7 +7,7 @@ import harness as h
 class HarnessTests(unittest.TestCase):
     def setUp(self):
         self.identity = {"revision": "test", "tree": "test", "contract_sha256": "test"}
-        self.rows = [{"case": "positive", "pass": True}, {"case": "negative", "pass": True}]
+        self.rows = [{"case": "valid", "pass": True, "status": 200, "response": {"valid": True, "message": "Payload conforms to PAC contract"}}, {"case": "unavailable", "pass": True, "status": None, "response": None}]
         self.bundle = {"identity": self.identity, "started": 900, "ended": 1000,
                        "records": self.rows, "records_sha256": h.digest(self.rows),
                        "execution_authority": False, "boundary_preserved": True,
@@ -17,7 +17,7 @@ class HarnessTests(unittest.TestCase):
                                "limitations": "local-trust-no-deployment-claim"}}
 
     def assess(self, bundle):
-        return h.evaluate(h.assess_evidence(bundle, self.identity, ["positive", "negative"], 1000))
+        return h.evaluate(h.assess_evidence(bundle, self.identity, ["valid", "unavailable"], 1000))
 
     def test_predicate_matrix(self):
         count = 0
@@ -40,9 +40,21 @@ class HarnessTests(unittest.TestCase):
                 self.assertFalse(self.assess(b)[1])
 
     def test_duplicate_and_contradictory_records(self):
-        for rows in ([self.rows[0], self.rows[0]], self.rows + [{"case": "positive", "pass": False}],
-                     [{"case": "positive", "pass": True}, {"case": "negative", "pass": False}]):
+        for rows in ([self.rows[0], self.rows[0]], self.rows + [{"case": "valid", "pass": False}],
+                     [{"case": "valid", "pass": True}, {"case": "unavailable", "pass": False}]):
             b = dict(self.bundle, records=rows, records_sha256=h.digest(rows))
+            self.assertFalse(self.assess(b)[1])
+
+    def test_observation_regressions(self):
+        for mutation in (
+            lambda b: b["records"][0].update(status=500, response=None),
+            lambda b: b.update(records=[{"case": n, "pass": True} for n in ("valid", "unavailable")]),
+            lambda b: b["records"][0].update(status=None, response=None),
+            lambda b: b["records"][0]["response"].update(execution_authority=True),
+        ):
+            b = copy.deepcopy(self.bundle)
+            mutation(b)
+            b["records_sha256"] = h.digest(b["records"])
             self.assertFalse(self.assess(b)[1])
 
     def test_precondition_mutations(self):
