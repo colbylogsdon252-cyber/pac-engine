@@ -162,6 +162,65 @@ def digest(value):
                                      allow_nan=False).encode()).hexdigest()
 
 
+def observation_pass(row):
+    """Recompute local consistency from observations, never from pass alone."""
+    name = row.get("case")
+    if row.get("pass") is not True:
+        return False
+    if name.startswith("predicate-"):
+        for i, (kind, states, expected) in enumerate(predicate_cases()):
+            if name == f"predicate-{i}:{kind}":
+                return (set(row) == {"case", "pass", "states", "expected", "observed"}
+                        and digest(row["states"]) == digest(states)
+                        and digest(row["expected"]) == digest(expected)
+                        and digest(row["observed"]) == digest(expected)
+                        and evaluate(states) == expected)
+        return False
+    status, body = row.get("status"), row.get("response")
+    if name == "unavailable":
+        return set(row) == {"case", "pass", "status", "response"} and status is None and body is None
+    if name == "repeat":
+        obs = row.get("observations")
+        return (set(row) == {"case", "pass", "observations"} and type(obs) is list
+                and len(obs) == 3 and all(type(o) in (list, tuple) and len(o) == 2
+                and canonical_match(o[0], o[1], 200, True, None) for o in obs))
+    framework = {"missing-bearer": 401, "wrong-bearer": 401, "malformed": 422,
+                 "non-object": 422, "missing-key": 503}
+    if name in framework:
+        return (set(row) == {"case", "pass", "status", "response", "expected_status"}
+                and row["expected_status"] == framework[name]
+                and framework_match(status, body, framework[name]))
+    if name == "valid":  # bounded synthetic adversarial fixture
+        return set(row) == {"case", "pass", "status", "response"} and canonical_match(status, body, 200, True, None)
+    for case, _, expected_status, valid, category in cases():
+        if name != case:
+            continue
+        if set(row) != {"case", "pass", "payload", "expected_status", "status", "response", "reference", "before", "after"}:
+            return False
+        if row["expected_status"] != expected_status or not canonical_match(status, body, expected_status, valid, category):
+            return False
+        if name in STRUCTURAL_ERRORS and not structural_match(name, status, body):
+            return False
+        reference = row["reference"]
+        if name != "expired":
+            return body == reference
+        payload, before, after = row["payload"], row["before"], row["after"]
+        if type(payload) is not dict or type(payload.get("proof_timestamp")) is not int or type(before) is not int or type(after) is not int or not 0 <= after-before <= 10:
+            return False
+        def shape(value):
+            if not canonical_match(400, value, 400, False, "temporal"):
+                return None
+            v = copy.deepcopy(value)
+            for item in v["error_classification"]:
+                item["message"] = item["message"].split("age_seconds=")[0]
+            v["errors"] = [e.split("age_seconds=")[0] for e in v["errors"]]
+            return v
+        return (shape(body) == shape(reference) and any(body["errors"] == [
+            f"temporal.proof_expired: age_seconds={a}, max_age_seconds=300"]
+            for a in range(before-payload["proof_timestamp"], after-payload["proof_timestamp"]+1)))
+    return False
+
+
 def assess_evidence(bundle, expected_identity, expected_cases, now):
     """Local evidence consistency, not cryptographic authenticity."""
     states = dict.fromkeys(KEYS, "FAIL")
@@ -192,7 +251,7 @@ def assess_evidence(bundle, expected_identity, expected_cases, now):
         integrity = False
     states["Epost"] = "PASS" if complete and fresh and integrity and bundle.get("identity") == expected_identity else "FAIL"
     states["Gpost"] = "PASS" if bundle.get("execution_authority") is False and bundle.get("boundary_preserved") is True else "FAIL"
-    states["Vpost"] = "PASS" if complete and all(row.get("pass") is True for row in rows) else "FAIL"
+    states["Vpost"] = "PASS" if complete and all(observation_pass(row) for row in rows) else "FAIL"
     states["Rpost"] = "PASS" if bundle.get("complete") is True and bundle.get("repeat_match") is True else "FAIL"
     return states
 
@@ -255,7 +314,7 @@ def run():
                                       for a in ages))
                 record(name, canonical_match(actual, body, status, valid, category) and parity
                        and (name not in STRUCTURAL_ERRORS or structural_match(name, actual, body)),
-                       payload=payload, expected_status=status, status=actual, response=body, parity=parity)
+                       payload=payload, expected_status=status, status=actual, response=body, reference=reference, before=before, after=after)
             for name, credential, payload, raw, expected in (
                 ("missing-bearer", None, fixture(), False, 401),
                 ("wrong-bearer", "incorrect", fixture(), False, 401),
@@ -275,7 +334,7 @@ def run():
             record("repeat", evidence["repeat_match"], observations=repeats)
             keyfile.unlink()
             status, body = request(port, key, fixture())
-            record("missing-key", status == 503 and type(body) is dict and set(body) == {"detail"}, status=status)
+            record("missing-key", status == 503 and type(body) is dict and set(body) == {"detail"}, status=status, response=body, expected_status=503)
         finally:
             proc.terminate()
             try:
@@ -284,7 +343,7 @@ def run():
                 proc.kill()
                 proc.wait()
         status, body = request(port, key, fixture())
-        record("unavailable", status is None and body is None, status=status)
+        record("unavailable", status is None and body is None, status=status, response=body)
     evidence["complete"] = True
     evidence["ended"] = int(time.time())
     evidence["boundary_preserved"] = identity() == evidence["identity"]
