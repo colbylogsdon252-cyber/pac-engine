@@ -108,7 +108,7 @@ def validate_temporal_validity(payload, contract):
     state_id_at_proof = payload.get(state_id_at_proof_field)
     current_state_id = payload.get(current_state_id_field)
 
-    if not isinstance(proof_timestamp, int):
+    if type(proof_timestamp) is not int:
         return [f"temporal.{timestamp_field} must be int epoch seconds"]
 
     if not isinstance(state_id_at_proof, str):
@@ -213,6 +213,12 @@ def validate_state_transition(payload, contract):
 
     if not isinstance(allowed, dict):
         return ["state_transition.allowed must be a dict"]
+
+    if not isinstance(current, str):
+        return ["state_transition.current_state must be string"]
+
+    if not isinstance(requested, str):
+        return ["state_transition.requested_state must be string"]
 
     if current not in allowed:
         return [f"undefined current state: {current}"]
