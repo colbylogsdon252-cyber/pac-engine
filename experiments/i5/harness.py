@@ -182,7 +182,10 @@ if __name__=="__main__":
     # Exclusive creation prevents overwriting historical evidence.
     # Flush each checkpoint to the reserved file; incomplete is always fail-closed.
     with args.output.open("x") as out:
+        latest = {"complete":False,"required_pass":False,"execution_authority":False,"records":[]}
         def checkpoint(evidence):
+            latest.clear()
+            latest.update(evidence)
             out.seek(0)
             out.truncate()
             json.dump(evidence, out, sort_keys=True, allow_nan=False)
@@ -199,7 +202,12 @@ if __name__=="__main__":
                 sys.exit(1)
             print(json.dumps({k:result[k] for k in ("complete","required_pass","execution_authority")}))
         except BaseException as exc:
-            # Preserve the latest successful checkpoint, without serializing secrets or traceback.
+            # Persist interruption state while retaining all previously captured records.
+            latest["complete"]=False
+            latest["required_pass"]=False
+            latest["execution_authority"]=False
+            latest["failure_type"]=type(exc).__name__
+            checkpoint(dict(latest))
             print(json.dumps({"complete":False,"required_pass":False,
                               "execution_authority":False,"failure_type":type(exc).__name__}),file=sys.stderr)
             raise
