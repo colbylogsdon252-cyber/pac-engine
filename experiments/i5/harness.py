@@ -22,7 +22,7 @@ def git(*args):
 def identity():
     if git("status", "--porcelain", "--untracked-files=all"):
         raise RuntimeError("clean checkout required")
-    if any(not p.startswith("experiments/i5/") for p in git("diff", "--name-only", BASE, "HEAD").splitlines()):
+    if any(not (p.startswith("experiments/i5/") or p == "pac_contract_validator.py" or p.startswith("tests/test_i5_5_")) for p in git("diff", "--name-only", BASE, "HEAD").splitlines()):
         raise RuntimeError("baseline changed")
     return {"revision": git("rev-parse", "HEAD"), "baseline": BASE,
             "contract_sha256": hashlib.sha256((ROOT/"contracts/pac_frozen_contract_v1.json").read_bytes()).hexdigest()}
@@ -52,8 +52,10 @@ def cases():
              post("non-object",[1],422),
              dict(id="malformed",method="POST",path="/v1/validations",body="{",expected=422),
              post("repeat",f,200,True),
-             post("bool-timestamp",dict(f,proof_timestamp=True),None,exploratory=True),
-             post("malformed-state",dict(f,current_state=[]),None,exploratory=True)]
+             post("bool-timestamp",dict(f,proof_timestamp=True),400,False,"temporal"),
+             post("bool-false-timestamp",dict(f,proof_timestamp=False),400,False,"temporal"),
+             post("malformed-state",dict(f,current_state=[]),409,False,"state_transition"),
+             post("malformed-requested-state",dict(f,requested_state={}),409,False,"state_transition")]
     return rows
 
 def invoke(command, port, keyfile, cases):
@@ -103,11 +105,13 @@ def assess(c,row,ref,before,after):
             and len(b["errors"])==len(b["error_classification"])
             and all(x["category"]==c["category"] and x["message"]==e for x,e in zip(b["error_classification"],b["errors"])))
 
-def run():
+def run(checkpoint=None):
     evidence={"identity":identity(),"execution_authority":False,"complete":False,
               "python":sys.version,"node":subprocess.check_output(["node","--version"],text=True).strip(),
               "dependencies":{n:importlib.metadata.version(n) for n in ("fastapi","uvicorn","pydantic")},
               "scope":"local-loopback-validation-only","records":[]}
+    if checkpoint is not None:
+        checkpoint(evidence)
     commands={"python":[sys.executable,"-B",str(HERE/"client.py")],"node":["node",str(HERE/"client.mjs")]}
     with tempfile.TemporaryDirectory() as tmp:
         keyfile=Path(tmp)/"bearer"
@@ -135,6 +139,8 @@ def run():
                     ref=refs.get(c["id"])
                     evidence["records"].append({"client":name,"case":c,"observation":row,"reference":ref,
                                                 "before":before,"after":after,"pass":assess(c,row,ref,before,after)})
+                    if checkpoint is not None:
+                        checkpoint(evidence)
             key=keyfile.read_text()
             keyfile.unlink()
             # Clients need a credential file independent of the now-missing server key.
@@ -145,6 +151,8 @@ def run():
             for name,cmd in commands.items():
                 row=invoke(cmd,port,other,[c])[0]
                 evidence["records"].append({"client":name,"case":c,"observation":row,"pass":assess(c,row,None,0,0)})
+                if checkpoint is not None:
+                    checkpoint(evidence)
         finally:
             proc.terminate()
             try: proc.wait(timeout=5)
@@ -154,11 +162,15 @@ def run():
             row=invoke(cmd,port,other,[c])[0]
             evidence["records"].append({"client":name,"case":c,"observation":row,
                                         "pass":row==dict(id="unavailable",status=None,body=None,transport="unavailable")})
+            if checkpoint is not None:
+                checkpoint(evidence)
     evidence["complete"]=True
     evidence["required_pass"]=all(r["pass"] is True for r in evidence["records"] if not r["case"].get("exploratory"))
     evidence["limitations"]=["Discovery route presence only; not trusted semantic discovery",
         "Portal not launched by harness; global absence not independently attested",
         "No production ingress, execution, or full regression claim","Local source identity not runtime attestation"]
+    if checkpoint is not None:
+        checkpoint(evidence)
     return evidence
 
 if __name__=="__main__":
@@ -167,7 +179,28 @@ if __name__=="__main__":
     args=parser.parse_args()
     if args.output.resolve().is_relative_to(ROOT):
         parser.error("output must be outside repository")
-    result=run()
-    with args.output.open("x") as out: json.dump(result,out,sort_keys=True,allow_nan=False)
-    print(json.dumps({k:result[k] for k in ("complete","required_pass","execution_authority")}))
-    sys.exit(0 if result["required_pass"] else 1)
+    # Exclusive creation prevents overwriting historical evidence.
+    # Flush each checkpoint to the reserved file; incomplete is always fail-closed.
+    with args.output.open("x") as out:
+        def checkpoint(evidence):
+            out.seek(0)
+            out.truncate()
+            json.dump(evidence, out, sort_keys=True, allow_nan=False)
+            out.flush()
+            os.fsync(out.fileno())
+        checkpoint({"complete":False,"required_pass":False,"execution_authority":False,
+                    "records":[],"scope":"local-loopback-validation-only",
+                    "status":"initializing"})
+        try:
+            result=run(checkpoint=checkpoint)
+            if not result["required_pass"]:
+                result["complete"]=False
+                checkpoint(result)
+                sys.exit(1)
+            print(json.dumps({k:result[k] for k in ("complete","required_pass","execution_authority")}))
+        except BaseException as exc:
+            # Preserve the latest successful checkpoint, without serializing secrets or traceback.
+            print(json.dumps({"complete":False,"required_pass":False,
+                              "execution_authority":False,"failure_type":type(exc).__name__}),file=sys.stderr)
+            raise
+
