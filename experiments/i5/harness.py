@@ -179,36 +179,54 @@ if __name__=="__main__":
     args=parser.parse_args()
     if args.output.resolve().is_relative_to(ROOT):
         parser.error("output must be outside repository")
-    # Exclusive creation prevents overwriting historical evidence.
-    # Flush each checkpoint to the reserved file; incomplete is always fail-closed.
-    with args.output.open("x") as out:
-        latest = {"complete":False,"required_pass":False,"execution_authority":False,"records":[]}
-        def checkpoint(evidence):
-            latest.clear()
-            latest.update(evidence)
-            out.seek(0)
-            out.truncate()
-            json.dump(evidence, out, sort_keys=True, allow_nan=False)
-            out.flush()
-            os.fsync(out.fileno())
-        checkpoint({"complete":False,"required_pass":False,"execution_authority":False,
-                    "records":[],"scope":"local-loopback-validation-only",
-                    "status":"initializing"})
+    # Reserve exclusively: never overwrite a pre-existing evidence file.
+    with args.output.open("x") as reserved:
+        reserved.write('{"complete":false,"required_pass":false,"execution_authority":false,"records":[],"status":"reserved"}')
+        reserved.flush()
+        os.fsync(reserved.fileno())
+    latest = {"complete":False,"required_pass":False,"execution_authority":False,"records":[]}
+    def checkpoint(evidence):
+        # Serialize before touching the destination; replace only a fully synced sibling.
+        payload=json.dumps(evidence,sort_keys=True,allow_nan=False).encode("utf-8")
+        candidate=None
         try:
-            result=run(checkpoint=checkpoint)
-            if not result["required_pass"]:
-                result["complete"]=False
-                checkpoint(result)
-                sys.exit(1)
-            print(json.dumps({k:result[k] for k in ("complete","required_pass","execution_authority")}))
-        except BaseException as exc:
-            # Persist interruption state while retaining all previously captured records.
-            latest["complete"]=False
-            latest["required_pass"]=False
-            latest["execution_authority"]=False
-            latest["failure_type"]=type(exc).__name__
-            checkpoint(dict(latest))
-            print(json.dumps({"complete":False,"required_pass":False,
-                              "execution_authority":False,"failure_type":type(exc).__name__}),file=sys.stderr)
-            raise
+            with tempfile.NamedTemporaryFile(mode="wb",dir=args.output.parent,
+                                             prefix="."+args.output.name+".",
+                                             suffix=".tmp",delete=False) as out:
+                candidate=Path(out.name)
+                out.write(payload)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(candidate,args.output)
+            candidate=None
+            directory_fd=os.open(args.output.parent,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            if candidate is not None:
+                candidate.unlink(missing_ok=True)
+        latest.clear()
+        latest.update(evidence)
+    checkpoint({"complete":False,"required_pass":False,"execution_authority":False,
+                "records":[],"scope":"local-loopback-validation-only",
+                "status":"initializing"})
+    try:
+        result=run(checkpoint=checkpoint)
+        if not result["required_pass"]:
+            result["complete"]=False
+            checkpoint(result)
+            sys.exit(1)
+        print(json.dumps({k:result[k] for k in ("complete","required_pass","execution_authority")}))
+    except BaseException as exc:
+        # A recoverable exception preserves the last committed snapshot on disk.
+        latest["complete"]=False
+        latest["required_pass"]=False
+        latest["execution_authority"]=False
+        latest["failure_type"]=type(exc).__name__
+        checkpoint(dict(latest))
+        print(json.dumps({"complete":False,"required_pass":False,
+                          "execution_authority":False,"failure_type":type(exc).__name__}),file=sys.stderr)
+        raise
 
