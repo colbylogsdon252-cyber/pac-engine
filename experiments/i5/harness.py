@@ -105,6 +105,29 @@ def assess(c,row,ref,before,after):
             and len(b["errors"])==len(b["error_classification"])
             and all(x["category"]==c["category"] and x["message"]==e for x,e in zip(b["error_classification"],b["errors"])))
 
+def atomic_checkpoint(destination, evidence):
+    """Publish complete, synced JSON on the same filesystem or retain prior snapshot."""
+    payload=json.dumps(evidence,sort_keys=True,allow_nan=False).encode("utf-8")
+    candidate=None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb",dir=destination.parent,
+                                         prefix="."+destination.name+".",
+                                         suffix=".tmp",delete=False) as out:
+            candidate=Path(out.name)
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(candidate,destination)
+        candidate=None
+        directory_fd=os.open(destination.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if candidate is not None:
+            candidate.unlink(missing_ok=True)
+
 def run(checkpoint=None):
     evidence={"identity":identity(),"execution_authority":False,"complete":False,
               "python":sys.version,"node":subprocess.check_output(["node","--version"],text=True).strip(),
@@ -186,27 +209,7 @@ if __name__=="__main__":
         os.fsync(reserved.fileno())
     latest = {"complete":False,"required_pass":False,"execution_authority":False,"records":[]}
     def checkpoint(evidence):
-        # Serialize before touching the destination; replace only a fully synced sibling.
-        payload=json.dumps(evidence,sort_keys=True,allow_nan=False).encode("utf-8")
-        candidate=None
-        try:
-            with tempfile.NamedTemporaryFile(mode="wb",dir=args.output.parent,
-                                             prefix="."+args.output.name+".",
-                                             suffix=".tmp",delete=False) as out:
-                candidate=Path(out.name)
-                out.write(payload)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(candidate,args.output)
-            candidate=None
-            directory_fd=os.open(args.output.parent,os.O_RDONLY|os.O_DIRECTORY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        finally:
-            if candidate is not None:
-                candidate.unlink(missing_ok=True)
+        atomic_checkpoint(args.output,evidence)
         latest.clear()
         latest.update(evidence)
     checkpoint({"complete":False,"required_pass":False,"execution_authority":False,
