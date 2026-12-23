@@ -22,7 +22,7 @@ def git(*args):
 def identity():
     if git("status", "--porcelain", "--untracked-files=all"):
         raise RuntimeError("clean checkout required")
-    if any(not (p.startswith("experiments/i5/") or p == "pac_contract_validator.py" or p.startswith("tests/test_i5_5_")) for p in git("diff", "--name-only", BASE, "HEAD").splitlines()):
+    if any(not (p.startswith("experiments/i5/") or p == "pac_contract_validator.py" or p.startswith("tests/test_i5_5_") or p == "tests/test_i5_atomic_checkpoint.py") for p in git("diff", "--name-only", BASE, "HEAD").splitlines()):
         raise RuntimeError("baseline changed")
     return {"revision": git("rev-parse", "HEAD"), "baseline": BASE,
             "contract_sha256": hashlib.sha256((ROOT/"contracts/pac_frozen_contract_v1.json").read_bytes()).hexdigest()}
