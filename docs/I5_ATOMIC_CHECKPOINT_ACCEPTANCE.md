@@ -51,3 +51,15 @@ The branch also contains `evidence/i5/I5_ACCEPTANCE_EVIDENCE_EXPORT.json`, a pre
 ## Disposition
 
 **IMPLEMENTED — VERIFIED (bounded acceptance).** Preserve outstanding integration and durability qualifications. Further regression, operational crash testing, or canonicalization requires separately scoped authorization and evidence.
+
+## 2026-12-23 — Bounded independent acceptance continuation (pre-correction record)
+
+Operator-supplied Codespaces screenshots show the branch at `43154c13aec31ba5a457582c6624e46a27a72285`, with `git status --short` empty after byte-for-byte comparison (`cmp -s`, exit 0) and removal of an untracked root-level duplicate of the committed evidence JSON. No committed historical evidence was deleted.
+
+- `python3 -B -m unittest discover -s tests -p 'test_i5_atomic_checkpoint.py' -v`: three tests `ok`, `Ran 3 tests in 0.123s`, `OK` (screenshot-attested repeat).
+- `python3 -B -m unittest discover -s tests -p 'test_i5_5_corrections.py' -v`: four tests `ok`, `Ran 4 tests in 0.002s`, `OK` (screenshot-attested).
+- `python3 -B experiments/i5/harness.py --output /workspaces/pac-i5-evidence/independent-acceptance-v2.json`: **failed before case execution** with `RuntimeError: baseline changed` in `identity()` (line 26); stderr reports `complete=false`, `required_pass=false`, `execution_authority=false`, `failure_type=RuntimeError`. The resulting external file is a failed-attempt artifact; its raw bytes have not been independently inspected and must not be counted as acceptance evidence.
+
+Independent connector inspection of `experiments/i5/harness.py` at the exact revision found the pinned baseline `57823151fb388190aa5fa998d9593e8fa63e9628` and a narrow changed-path allowlist. A connector comparison from that baseline to `43154c13aec31ba5a457582c6624e46a27a72285` confirms two approved committed additions were omitted from the allowlist: `docs/I5_ATOMIC_CHECKPOINT_ACCEPTANCE.md` and `evidence/i5/I5_ACCEPTANCE_EVIDENCE_EXPORT.json`. The frozen contract file is not in the changed-path list. This explains the guard failure; it does **not** demonstrate a successful acceptance run.
+
+**Correction authorized:** admit only those two exact paths into the existing baseline changed-path guard; retain the baseline SHA, clean-tree gate, frozen-contract digest computation, and default rejection of other changed paths. Prove an unrelated changed path still rejects, then rerun independent acceptance. This record precedes that correction and does not pre-certify its result. No protected execution or canonicalization is authorized. Existing storage, production, transport, and broader integration limitations remain open.
