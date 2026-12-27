@@ -11,6 +11,43 @@ import subprocess
 import sys
 
 
+
+# Fixed historical acceptance policy. CLI arguments cannot authorize new identities.
+APPROVED_SOURCE = "a1a9f7c300a9f9ba0d8d5e079c7007bdebc71de4"
+APPROVED_TREE = "6d53f31843e6f58574a28ec794d2bc88677876d4"
+APPROVED_CONTRACT = "6216fd85af2f49dfc33cc6eb15bf7ad4a7b6953240c5885d48e035e5e5f27f33"
+APPROVED_PUBLICATION = "00051f29c3536d62abfb79526858f291b81af45d"
+APPROVED_ARTIFACT = Path("evidence/i5/independent-acceptance-i57.json")
+APPROVED_EVIDENCE_SHA256 = "0ed0e9dd8113416c9e86f1ab84a0924b83a2bf4edba50321b9d552ea57107b66"
+APPROVED_BASELINE = "57823151fb388190aa5fa998d9593e8fa63e9628"
+MANDATORY_CASES = {
+    "discovery": (200, None),
+    "__start__:draft": (200, True),
+    "draft:validated": (200, True),
+    "validated:approved": (200, True),
+    "validated:rejected": (200, True),
+    "approved:__terminal__": (200, True),
+    "rejected:__terminal__": (200, True),
+    "schema": (422, False),
+    "nested": (422, False),
+    "expired": (400, False),
+    "future": (400, False),
+    "identity": (400, False),
+    "edge": (409, False),
+    "compound": (400, False),
+    "missing": (401, None),
+    "wrong": (401, None),
+    "non-object": (422, None),
+    "malformed": (422, None),
+    "repeat": (200, True),
+    "bool-timestamp": (400, False),
+    "bool-false-timestamp": (400, False),
+    "malformed-state": (409, False),
+    "malformed-requested-state": (409, False),
+    "missing-config": (503, None),
+    "unavailable": (None, None),
+}
+
 class VerificationError(Exception):
     pass
 
@@ -35,6 +72,10 @@ def verify(repo, source, expected_tree, contract_digest, publication, artifact_p
             raise VerificationError("invalid expected " + name + " digest")
         if any(c not in "0123456789abcdef" for c in value):
             raise VerificationError("invalid expected " + name + " digest")
+    if (source, expected_tree, contract_digest, publication, artifact_path, expected_count) != (
+            APPROVED_SOURCE, APPROVED_TREE, APPROVED_CONTRACT, APPROVED_PUBLICATION,
+            APPROVED_ARTIFACT, 50):
+        raise VerificationError("acceptance policy mismatch")
     if expected_count < 1:
         raise VerificationError("expected record count must be positive")
     if artifact_path.is_absolute() or ".." in artifact_path.parts or not artifact_path.parts:
@@ -69,6 +110,8 @@ def verify(repo, source, expected_tree, contract_digest, publication, artifact_p
     if artifact.returncode:
         raise VerificationError("published evidence unavailable")
     evidence_digest = hashlib.sha256(artifact.stdout).hexdigest()
+    if evidence_digest != APPROVED_EVIDENCE_SHA256:
+        raise VerificationError("published evidence digest mismatch")
     try:
         evidence = json.loads(artifact.stdout)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -78,6 +121,8 @@ def verify(repo, source, expected_tree, contract_digest, publication, artifact_p
     identity = evidence.get("identity")
     if not isinstance(identity, dict) or identity.get("revision") != source:
         raise VerificationError("evidence source revision mismatch")
+    if identity.get("baseline") != APPROVED_BASELINE:
+        raise VerificationError("evidence baseline mismatch")
     if identity.get("contract_sha256") != contract_digest:
         raise VerificationError("evidence contract digest mismatch")
     if evidence.get("complete") is not True or evidence.get("required_pass") is not True:
@@ -101,6 +146,11 @@ def verify(repo, source, expected_tree, contract_digest, publication, artifact_p
         case_id = case.get("id")
         if client not in ("python", "node") or not isinstance(case_id, str):
             raise VerificationError("unexpected client or case")
+        if case_id not in MANDATORY_CASES:
+            raise VerificationError("unexpected mandatory case")
+        expected_status, expected_valid = MANDATORY_CASES[case_id]
+        if case.get("expected") != expected_status or case.get("valid") != expected_valid:
+            raise VerificationError("mandatory case oracle mismatch")
         pair = (client, case_id)
         if pair in seen:
             raise VerificationError("duplicate client/case")
@@ -119,6 +169,9 @@ def verify(repo, source, expected_tree, contract_digest, publication, artifact_p
             raise VerificationError("positive validation mismatch")
         if case.get("valid") is False and observation.get("body", {}).get("valid") is not False:
             raise VerificationError("negative validation mismatch")
+    for required_client in ("python", "node"):
+        if {case_id for client, case_id in seen if client == required_client} != set(MANDATORY_CASES):
+            raise VerificationError("mandatory case inventory mismatch")
     if clients.get("python") != expected_count // 2 or clients.get("node") != expected_count // 2:
         raise VerificationError("client record distribution mismatch")
     if expected_count % 2:
