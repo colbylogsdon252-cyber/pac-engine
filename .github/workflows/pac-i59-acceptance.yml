@@ -1,0 +1,52 @@
+name: PAC I5.9 Isolated Acceptance
+
+on:
+  push:
+    branches:
+      - i5-5-isolated-corrections
+    paths:
+      - experiments/i5/acceptance_collector_i59.py
+      - tests/test_i5_8_mandatory_case_substitution.py
+      - experiments/i5/revision_pinned_verifier.py
+      - .github/workflows/pac-i59-acceptance.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pac-i59-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  isolated-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout exact triggering revision with history
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Confirm clean checkout
+        run: git diff --exit-code
+
+      - name: Execute isolated acceptance and collect JSON
+        env:
+          PAC_I59_OUTPUT: ${{ runner.temp }}/pac-i59-acceptance.json
+        run: python3 -B experiments/i5/acceptance_collector_i59.py
+
+      - name: Publish short-retention diagnostic artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pac-i59-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pac-i59-acceptance.json
+          if-no-files-found: error
+          retention-days: 7
