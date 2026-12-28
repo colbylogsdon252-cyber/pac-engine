@@ -1,0 +1,75 @@
+{
+  "checks": [
+    {
+      "exit_code": 0,
+      "id": "approved-positive",
+      "pass": true,
+      "response": {
+        "clients": {
+          "node": 25,
+          "python": 25
+        },
+        "contract_sha256": "6216fd85af2f49dfc33cc6eb15bf7ad4a7b6953240c5885d48e035e5e5f27f33",
+        "evidence_sha256": "0ed0e9dd8113416c9e86f1ab84a0924b83a2bf4edba50321b9d552ea57107b66",
+        "execution_authority": false,
+        "publication_revision": "00051f29c3536d62abfb79526858f291b81af45d",
+        "records": 50,
+        "scope": "recorded-evidence-verification-only",
+        "source_revision": "a1a9f7c300a9f9ba0d8d5e079c7007bdebc71de4",
+        "source_tree": "6d53f31843e6f58574a28ec794d2bc88677876d4",
+        "verified": true
+      },
+      "stderr": "",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout": "{\"clients\": {\"node\": 25, \"python\": 25}, \"contract_sha256\": \"6216fd85af2f49dfc33cc6eb15bf7ad4a7b6953240c5885d48e035e5e5f27f33\", \"evidence_sha256\": \"0ed0e9dd8113416c9e86f1ab84a0924b83a2bf4edba50321b9d552ea57107b66\", \"execution_authority\": false, \"publication_revision\": \"00051f29c3536d62abfb79526858f291b81af45d\", \"records\": 50, \"scope\": \"recorded-evidence-verification-only\", \"source_revision\": \"a1a9f7c300a9f9ba0d8d5e079c7007bdebc71de4\", \"source_tree\": \"6d53f31843e6f58574a28ec794d2bc88677876d4\", \"verified\": true}\n",
+      "stdout_sha256": "ac885a6b2cab77f6bf21af2f1884d2f7494ff7c803463bfbf94a01ad1da018f1"
+    },
+    {
+      "exit_code": 1,
+      "id": "unauthorized-policy",
+      "pass": true,
+      "response": {
+        "error": "acceptance policy mismatch",
+        "execution_authority": false,
+        "verified": false
+      },
+      "stderr": "{\"verified\": false, \"execution_authority\": false, \"error\": \"acceptance policy mismatch\"}\n",
+      "stderr_sha256": "2cea984bea30c433bfd9c82225400aa6bc0b409e70a8697fe90b62634919aad3",
+      "stdout": "",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "exit_code": 0,
+      "id": "mandatory-case-substitution",
+      "pass": true,
+      "stderr": "test_substituted_case_rejected_even_when_record_count_and_digest_gate_pass (test_i5_8_mandatory_case_substitution.MandatoryCaseSubstitutionAcceptance.test_substituted_case_rejected_even_when_record_count_and_digest_gate_pass) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.018s\n\nOK\n",
+      "stderr_sha256": "1078851d36636593a5d25766b9975561a4ab9a3c83927031d7b16ee3c3dd752a",
+      "stdout": "",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "clean_checkout_after": true,
+  "contract_sha256": "6216fd85af2f49dfc33cc6eb15bf7ad4a7b6953240c5885d48e035e5e5f27f33",
+  "evidence_path": "evidence/i5/independent-acceptance-i57.json",
+  "evidence_sha256": "0ed0e9dd8113416c9e86f1ab84a0924b83a2bf4edba50321b9d552ea57107b66",
+  "execution_authority": false,
+  "limitations": [
+    "GitHub Actions runner is not an independent legal or execution authority",
+    "Recorded historical HTTP observations are not rerun",
+    "Fault-injection tests mock evidence retrieval and digest in process memory",
+    "Artifacts expire; durable repository publication requires separate review",
+    "No production, current-tip regression, or canonicalization claim"
+  ],
+  "publication_commit": "00051f29c3536d62abfb79526858f291b81af45d",
+  "runner_python": "3.12.16",
+  "schema": "pac-i5.9-acceptance-v1",
+  "scope": "historical-recorded-evidence-and-isolated-test-only",
+  "source_commit": "a1a9f7c300a9f9ba0d8d5e079c7007bdebc71de4",
+  "source_tree": "6d53f31843e6f58574a28ec794d2bc88677876d4",
+  "test_sha256": "531419526b67c26a9c5a3516d5e6714e81e8a579f18667b55bfc762e15deeb22",
+  "timestamp_utc": "2026-12-27T16:35:47.947162+00:00",
+  "verified": true,
+  "verifier_revision": "dd553879a00175c712043efe40c21642ce614815",
+  "verifier_sha256": "04c02501a45619e6744a0412a060ba014d5c6d85d168069ff99f51c78b2cb3d8",
+  "verifier_tree": "1cbde377c2f07cf8a3bb99fa9a12f475f2b83da0"
+}
